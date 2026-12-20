@@ -142,6 +142,10 @@ class texture
                      static_cast<float>( rect.w ), static_cast<float>( rect.h ) } ) { }
         texture() = default;
 
+        /// The SDL texture of the atlas and the place of this sprite in it (for SDL_RenderGeometry).
+        auto sdl_texture() const -> SDL_Texture * { return sdl_texture_ptr.get(); } // *NOPAD*
+        auto source_rect() const -> const SDL_FRect & { return srcrect; } // *NOPAD*
+
         /// Returns the width (first) and height (second) of the stored texture.
         std::pair<int, int> dimension() const {
             return std::make_pair( static_cast<int>( srcrect.w ), static_cast<int>( srcrect.h ) );

@@ -2389,6 +2389,34 @@ void options_manager::add_options_graphics()
        );
     get_option( "COLORED_LIGHTING" ).setPrerequisite( "USE_TILES" );
 
+    add( "SMOOTH_LIGHTING", graphics, translate_marker( "Smooth lighting" ),
+         translate_marker( "Tiles only, not isometric.  If true, light and darkness change smoothly between tiles instead of tile by tile, and dim tiles are darker instead of gray." ),
+         true, COPT_CURSES_HIDE
+       );
+
+    get_option( "SMOOTH_LIGHTING" ).setPrerequisite( "USE_TILES" );
+
+    add( "AMBIENT_OCCLUSION", graphics, translate_marker( "Shading at walls" ),
+         translate_marker( "Tiles only, not isometric.  If true, the ground is a little darker at the base of walls and in corners." ),
+         true, COPT_CURSES_HIDE
+       );
+
+    get_option( "AMBIENT_OCCLUSION" ).setPrerequisite( "USE_TILES" );
+
+    add( "SUN_SHADOWS", graphics, translate_marker( "Sun shadows" ),
+         translate_marker( "Tiles only, not isometric.  If true, in daylight walls, trees, furniture, vehicles and creatures cast shadows.  The shadows move with the sun." ),
+         true, COPT_CURSES_HIDE
+       );
+
+    get_option( "SUN_SHADOWS" ).setPrerequisite( "USE_TILES" );
+
+    add( "SHADOW_STRENGTH", graphics, translate_marker( "Shadow strength" ),
+         translate_marker( "How dark the shading at walls and the sun shadows are, in percent." ),
+         10, 100, 55, COPT_CURSES_HIDE
+       );
+
+    get_option( "SHADOW_STRENGTH" ).setPrerequisite( "USE_TILES" );
+
     add( "TILES", graphics, translate_marker( "Choose tileset" ),
          translate_marker( "Choose the tileset you want to use." ),
          build_tilesets_list(), "UNDEAD_PEOPLE_BASE", COPT_CURSES_HIDE
