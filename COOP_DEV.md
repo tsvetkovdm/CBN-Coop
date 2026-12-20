@@ -58,6 +58,42 @@ is only on one side) is a bug.
   3x3 overmaps around its player (`share_overmap_knowledge`). Not menu-safe: waits while
   the overmap screen is open.
 
+## Graphics (tiles)
+
+Work on the look of the game for new players. Done in single-player, not co-op specific; both
+machines draw the same picture because it depends only on the game state (time, light,
+positions). Branch `feat/smooth-visuals`.
+
+- **Default tileset**: UltiCa (`UltimateCataclysm`), chosen by the user; the overmap keeps
+  UndeadPeople (UltiCa has almost no overmap tiles). Defaults apply only to a new
+  `config/options.json`.
+- **HitButton_iso** (the only isometric tileset in the repo) was checked: 16x20 pixel art from
+  old DDA, many modern ids missing, hard to read. The user rejected it; no isometric work.
+  Co-op things in it (partner, HUD) draw the same as in top-down.
+- **Smooth movement** (`src/tiles/motion.*`, option `SMOOTH_MOVEMENT` off/camera/all and
+  `SMOOTH_MOVEMENT_DURATION`, needs `ANIMATIONS`): a tracker per object in absolute
+  coordinates (map shifts do not jump). The camera lags behind the view center: `op` gets a
+  pixel shift and the drawn area grows by `camera_margin` tiles. Sliding creatures are drawn
+  after all rows of their z-level (`deferred_critters`), so the next row does not cover them.
+  Jumps longer than 2.5 tiles, z changes, moving vehicles and objects not seen in the
+  previous frame snap. `get_player_input` redraws every 15 ms while `tile_motion::needs_frames()`.
+- **Volume effects** (`src/tiles/ambience.*`, options `SMOOTH_LIGHTING`,
+  `AMBIENT_OCCLUSION`, `SUN_SHADOWS`, `SHADOW_STRENGTH`; top-down only, off in isometric
+  view and with night vision / underwater):
+  - Smooth light: dim (`LOW`) tiles are drawn in color (not grayscale) and a dark-blue overlay
+    is drawn over the map with `SDL_RenderGeometry`: 4 quads per tile, corner opacity is the
+    average of the neighbour tiles (`darkness_for_light` from the apparent light).
+  - Shading at walls: gradients on the ground at wall-like neighbours, drawn after the ground of
+    each row.
+  - Sun shadows: before the rows, a shadow pre-pass (`shadow_prepass`) draws into a
+    half-size mask texture (kept in the renderer properties): walls and vehicle tiles as
+    extruded blocks, and every sprite taller than a tile (trees, people, tall furniture) as its
+    silhouette laid down on the ground (`add_sprite_shadow`). Casters of block shadows,
+    indoor and unseen tiles are erased. The mask is drawn band by band after the ground of
+    each row, so shadows are under furniture, items and creatures. The sun direction follows
+    `sunrise`/`sunset`; weather and night weaken or remove it.
+- Tests: `tests/tile_motion_test.cpp`, `tests/tile_ambience_test.cpp` (pure logic, no SDL).
+
 ## Code rules
 
 - Follow `AGENTS.md` (trailing return types, `auto`, designated initializers, `std::optional`,
@@ -92,6 +128,20 @@ is only on one side) is a bug.
     127.0.0.1`) in tmux sessions `h` / `c`, 140x45. "Play Now!" works for both.
   - Lua checks: `overmapbuffer.seen(TripointAbsOmt.new(x,y,z))`, `overmapbuffer.reveal(...)`,
     `gapi.place_player_overmap_at(...)`.
+  - Tiles build (for screenshots): also clone `SDL_ttf` (`release-3.2.2`) and `SDL_image`
+    (`release-3.4.4`) into `/home/claude/deps/`, `apt-get install` X11 dev packages,
+    `libfreetype-dev libharfbuzz-dev libpng-dev libjxl-dev xvfb xdotool imagemagick ffmpeg`,
+    configure `-DCURSES=OFF -DTILES=ON` with `-DFETCHCONTENT_SOURCE_DIR_SDL3_TTF=...`,
+    `..._SDL3_IMAGE=...`, `-DSDLTTF_VENDORED=OFF -DSDLIMAGE_VENDORED=OFF -DSDLIMAGE_AVIF=OFF
+    -DSDLIMAGE_WEBP=OFF -DSDLIMAGE_TIF=OFF -DSDL_X11_XTEST=OFF`, target `cataclysm-bn-tiles`.
+    Run under `Xvfb :95` (display `:99` is used by the session's browser), userdir with
+    `gfx/` symlinked to the repo tilesets (the Linux build does not find `./gfx`). Keys with
+    `xdotool key --window <id>`, screenshots with `import -window root`, motion with
+    `ffmpeg -f x11grab`. Debug menu: weather `F12 m w`, time `F12 m t h`, teleport `F12 t l`
+    (`/` searches the overmap), reveal `F12 m r`, kill monsters `F12 m K`.
+  - Unit tests of `src/tiles/` without the full test build: compile Catch main + the two test
+    files + `src/tiles/*.cpp` with the flags of `ninja -t commands` and
+    `-ffunction-sections -Wl,--gc-sections`.
 - tmux tips: run `stty -ixon` in the panes (Ctrl+S
   is XOFF otherwise). Type into text fields one character at a time (the game drops repeated
   keys). Debug menu: F12. Lua console: F12 → l, Enter to edit, Ctrl+S to run.
@@ -119,11 +169,19 @@ Visible differences between host and client (fix first):
 
 Features:
 
-- Smooth movement animation of the partner.
 - Shared overmap notes (`N` on the overmap) and live partner reveals while the overmap
   screen is open.
 - Host aiming pauses the world for both (known limitation; would need a rework of the
   aiming screen to keep its target list valid while the world runs).
+
+Graphics (next steps):
+
+- Check smoothness and the new effects on Windows (user's PC, GPU renderer); tune
+  `SMOOTH_MOVEMENT_DURATION` default (110 ms) and `SHADOW_STRENGTH` (55) after that.
+- Light sources do not cast shadows (only the sun). Rotated vehicle parts cast block
+  shadows only.
+- The new options have no Russian text yet (the translation is downloaded separately).
+- No effects in isometric view; no good isometric tileset exists for BN.
 
 Code health:
 
