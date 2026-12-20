@@ -2259,6 +2259,22 @@ void options_manager::add_options_graphics()
 
     get_option( "SKIP_EXPLOSION_ANIMATION_AFTER" ).setPrerequisite( "ANIMATIONS" );
 
+    add( "SMOOTH_MOVEMENT", graphics, translate_marker( "Smooth movement" ),
+    translate_marker( "Tiles only.  Off: the map jumps from tile to tile.  Camera: the view slides after the player.  Camera and creatures: creatures also slide from tile to tile." ), {
+        { "off", translate_marker( "Off" ) },
+        { "camera", translate_marker( "Camera" ) },
+        { "all", translate_marker( "Camera and creatures" ) }
+    }, "all", COPT_CURSES_HIDE );
+
+    get_option( "SMOOTH_MOVEMENT" ).setPrerequisite( "ANIMATIONS" );
+
+    add( "SMOOTH_MOVEMENT_DURATION", graphics, translate_marker( "Smooth movement time" ),
+         translate_marker( "How long one step of smooth movement takes, in ms." ),
+         40, 300, 110, COPT_CURSES_HIDE
+       );
+
+    get_option( "SMOOTH_MOVEMENT_DURATION" ).setPrerequisites( "SMOOTH_MOVEMENT", { "camera", "all" } );
+
     add( "BULLETS_AS_LASERS", graphics, translate_marker( "Draw bullets as lines" ),
          translate_marker( "If true, bullets are drawn as lines of images, and the animation lasts only one frame." ),
          true
@@ -2373,9 +2389,37 @@ void options_manager::add_options_graphics()
        );
     get_option( "COLORED_LIGHTING" ).setPrerequisite( "USE_TILES" );
 
+    add( "SMOOTH_LIGHTING", graphics, translate_marker( "Smooth lighting" ),
+         translate_marker( "Tiles only, not isometric.  If true, light and darkness change smoothly between tiles instead of tile by tile, and dim tiles are darker instead of gray." ),
+         true, COPT_CURSES_HIDE
+       );
+
+    get_option( "SMOOTH_LIGHTING" ).setPrerequisite( "USE_TILES" );
+
+    add( "AMBIENT_OCCLUSION", graphics, translate_marker( "Shading at walls" ),
+         translate_marker( "Tiles only, not isometric.  If true, the ground is a little darker at the base of walls and in corners." ),
+         true, COPT_CURSES_HIDE
+       );
+
+    get_option( "AMBIENT_OCCLUSION" ).setPrerequisite( "USE_TILES" );
+
+    add( "SUN_SHADOWS", graphics, translate_marker( "Sun shadows" ),
+         translate_marker( "Tiles only, not isometric.  If true, in daylight walls, trees, furniture, vehicles and creatures cast shadows.  The shadows move with the sun." ),
+         true, COPT_CURSES_HIDE
+       );
+
+    get_option( "SUN_SHADOWS" ).setPrerequisite( "USE_TILES" );
+
+    add( "SHADOW_STRENGTH", graphics, translate_marker( "Shadow strength" ),
+         translate_marker( "How dark the shading at walls and the sun shadows are, in percent." ),
+         10, 100, 55, COPT_CURSES_HIDE
+       );
+
+    get_option( "SHADOW_STRENGTH" ).setPrerequisite( "USE_TILES" );
+
     add( "TILES", graphics, translate_marker( "Choose tileset" ),
          translate_marker( "Choose the tileset you want to use." ),
-         build_tilesets_list(), "UNDEAD_PEOPLE_BASE", COPT_CURSES_HIDE
+         build_tilesets_list(), "UltimateCataclysm", COPT_CURSES_HIDE
        ); // populate the options dynamically
 
     get_option( "TILES" ).setPrerequisite( "USE_TILES" );

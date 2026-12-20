@@ -6,6 +6,8 @@
 #    include "calendar.h"
 #    include "cata_tiles.h"
 #    include "coop/coop.h"
+#    include "tiles/ambience.h"
+#    include "tiles/motion.h"
 #    include "cata_utility.h"
 #    include "catacharset.h"
 #    include "character.h"
@@ -282,6 +284,214 @@ void draw_zone_overlay( const draw_zone_overlay_options &opt )
         opt.overlay_strings.emplace( center,
                                      formatted_text( opt.name, catacurses::white, text_alignment::center ) );
     }
+}
+
+// --- smooth movement (tiles/motion.h) ---
+
+/// Screen shift (pixels) of the creature that is drawn now.
+auto entity_screen_shift = point_zero;
+/// Extra tiles drawn around the visible area while the camera slides.
+auto camera_margin = 0;
+/// True while the main map is drawn and creatures slide between tiles.
+auto creatures_slide = false;
+/// True while the sliding creatures are drawn (after their z-level).
+auto drawing_deferred_critters = false;
+
+/// A sliding creature. It is drawn after all tiles of its z-level, so the
+/// terrain of the next row does not cover it while it is between two rows.
+struct deferred_critter {
+    tripoint_bub_ms pos;
+    lit_level ll;
+    int height_3d;
+    std::array<bool, 5> invisible;
+    int z_drop;
+    point shift;
+};
+auto deferred_critters = std::vector<deferred_critter> {};
+
+/// Screen shift (pixels) of an offset in tiles.
+auto motion_to_screen( const tile_motion::tile_offset &off, const bool iso, const int tile_w,
+                       const int tile_h ) -> point
+{
+    if( iso ) {
+        return point( static_cast<int>( std::lround( ( off.x + off.y ) * tile_w / 2.0f ) ),
+                      static_cast<int>( std::lround( ( off.y - off.x ) * tile_w / 4.0f ) ) );
+    }
+    return point( static_cast<int>( std::lround( off.x * tile_w ) ),
+                  static_cast<int>( std::lround( off.y * tile_h ) ) );
+}
+
+/// True if @p p is on a moving vehicle: creatures there move with the vehicle and do not slide.
+auto on_moving_vehicle( const tripoint_bub_ms &p ) -> bool
+{
+    const auto vp = get_map().veh_at( p );
+    return vp && vp->vehicle().velocity != 0;
+}
+
+// --- volume effects (tiles/ambience.h) ---
+
+/// True while sprites cast their sun shadows into the shadow mask instead of being drawn.
+auto shadow_prepass = false;
+/// Sun shadow offset, in pixels per pixel of height.
+auto sun_px = SDL_FPoint { .x = 0.0f, .y = 0.0f };
+/// True while dim tiles are drawn in color: smooth lighting draws the darkness over them.
+auto smooth_light_frame = false;
+
+/// Black triangles with an opacity per corner, drawn in one call.
+struct geometry_batch {
+    std::vector<SDL_Vertex> vertices;
+    std::vector<int> indices;
+};
+
+/// Black, the color of shading.
+constexpr auto shade_black = SDL_FColor { .r = 0.0f, .g = 0.0f, .b = 0.0f, .a = 1.0f };
+
+/// Add a quad (corners clockwise from the top left) with an opacity per corner.
+/// @p tint: color of the shade (black, or a cold night blue).
+auto add_quad( geometry_batch &batch, const std::array<SDL_FPoint, 4> &corners,
+               const std::array<float, 4> &alpha, const SDL_FColor &tint = shade_black ) -> void
+{
+    const auto base = static_cast<int>( batch.vertices.size() );
+    for( auto i = 0; i < 4; ++i ) {
+        batch.vertices.push_back( SDL_Vertex{
+            .position = corners[i],
+            .color = SDL_FColor{ .r = tint.r, .g = tint.g, .b = tint.b, .a = alpha[i] },
+            .tex_coord = SDL_FPoint{ .x = 0.0f, .y = 0.0f },
+        } );
+    }
+    batch.indices.insert( batch.indices.end(), { base, base + 1, base + 2, base, base + 2, base + 3 } );
+}
+
+/// Draw and empty @p batch.
+auto flush( geometry_batch &batch, SDL_Renderer *renderer ) -> void
+{
+    if( !batch.indices.empty() ) {
+        auto old_mode = SDL_BLENDMODE_BLEND;
+        SDL_GetRenderDrawBlendMode( renderer, &old_mode );
+        SDL_SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
+        SDL_RenderGeometry( renderer, nullptr, batch.vertices.data(),
+                            static_cast<int>( batch.vertices.size() ), batch.indices.data(),
+                            static_cast<int>( batch.indices.size() ) );
+        SDL_SetRenderDrawBlendMode( renderer, old_mode );
+    }
+    batch.vertices.clear();
+    batch.indices.clear();
+}
+
+/// True for terrain that stands up like a wall: it shades the ground next to it.
+auto is_wall_like( const ter_t &t ) -> bool
+{
+    return t.has_flag( TFLAG_WALL ) || t.has_flag( TFLAG_CONNECT_TO_WALL ) ||
+           ( !t.transparent && t.movecost == 0 );
+}
+
+/// True for terrain that casts its sun shadow from its sprite (trees and bushes).
+auto casts_sprite_shadow( const ter_t &t ) -> bool
+{
+    return t.has_flag( TFLAG_TREE ) || t.has_flag( TFLAG_YOUNG ) || t.has_flag( TFLAG_SHRUB );
+}
+
+/// Height (in tiles) of the block that terrain at a tile is for sun shadows; 0 if none.
+auto terrain_block_height( const ter_t &t ) -> float
+{
+    if( casts_sprite_shadow( t ) ) {
+        return 0.0f;
+    }
+    if( is_wall_like( t ) ) {
+        return 1.0f;
+    }
+    return t.movecost == 0 ? 0.5f : 0.0f;
+}
+
+/// Sun shadow of a block on tile @p tl (pixels, size @p w x @p h), @p height_px tall.
+auto add_block_shadow( geometry_batch &batch, const SDL_FPoint &tl, const float w, const float h,
+                       const float height_px ) -> void
+{
+    const auto s = SDL_FPoint{ .x = sun_px.x * height_px, .y = sun_px.y * height_px };
+    const auto base = std::array{
+        SDL_FPoint{ .x = tl.x, .y = tl.y }, SDL_FPoint{ .x = tl.x + w, .y = tl.y },
+        SDL_FPoint{ .x = tl.x + w, .y = tl.y + h }, SDL_FPoint{ .x = tl.x, .y = tl.y + h },
+    };
+    const auto shifted = [&]( const SDL_FPoint & p ) { return SDL_FPoint{ .x = p.x + s.x, .y = p.y + s.y }; };
+    const auto opaque = std::array{ 1.0f, 1.0f, 1.0f, 1.0f };
+    // the top of the block, moved along the shadow
+    add_quad( batch, { shifted( base[0] ), shifted( base[1] ), shifted( base[2] ), shifted( base[3] ) },
+              opaque );
+    // the sides: from each edge of the base to its moved copy
+    for( auto i = 0; i < 4; ++i ) {
+        const auto &a = base[i];
+        const auto &b = base[( i + 1 ) % 4];
+        add_quad( batch, { a, b, shifted( b ), shifted( a ) }, opaque );
+    }
+}
+
+/// Cast the sun shadow of a sprite drawn at @p dst: the sprite lies down on the ground
+/// from its bottom edge, away from the sun.
+auto add_sprite_shadow( SDL_Renderer *renderer, const texture &tex, const SDL_Rect &dst,
+                        const bool flip ) -> void
+{
+    auto *const sdl_tex = tex.sdl_texture();
+    auto tex_w = 0.0f;
+    auto tex_h = 0.0f;
+    if( sdl_tex == nullptr || !SDL_GetTextureSize( sdl_tex, &tex_w, &tex_h ) ) {
+        return;
+    }
+    const auto &src = tex.source_rect();
+    auto u0 = src.x / tex_w;
+    auto u1 = ( src.x + src.w ) / tex_w;
+    if( flip ) {
+        std::swap( u0, u1 );
+    }
+    const auto v0 = src.y / tex_h;
+    const auto v1 = ( src.y + src.h ) / tex_h;
+    const auto x = static_cast<float>( dst.x );
+    const auto w = static_cast<float>( dst.w );
+    const auto ground = static_cast<float>( dst.y + dst.h );
+    const auto h = static_cast<float>( dst.h );
+    const auto sx = sun_px.x * h;
+    const auto sy = sun_px.y * h;
+    const auto black = SDL_FColor{ .r = 0.0f, .g = 0.0f, .b = 0.0f, .a = 1.0f };
+    const auto vertices = std::array{
+        SDL_Vertex{ .position = { .x = x, .y = ground }, .color = black, .tex_coord = { .x = u0, .y = v1 } },
+        SDL_Vertex{ .position = { .x = x + w, .y = ground }, .color = black, .tex_coord = { .x = u1, .y = v1 } },
+        SDL_Vertex{ .position = { .x = x + w + sx, .y = ground + sy }, .color = black, .tex_coord = { .x = u1, .y = v0 } },
+        SDL_Vertex{ .position = { .x = x + sx, .y = ground + sy }, .color = black, .tex_coord = { .x = u0, .y = v0 } },
+    };
+    const auto indices = std::array{ 0, 1, 2, 0, 2, 3 };
+    SDL_RenderGeometry( renderer, sdl_tex, vertices.data(), 4, indices.data(), 6 );
+}
+
+/// The shadow mask of @p renderer, @p w x @p h, created on first use.
+/// It is kept in the properties of the renderer, so it goes away with the renderer.
+auto shadow_mask_texture( SDL_Renderer *renderer, const int w,
+                          const int h ) -> SDL_Texture * // *NOPAD*
+{
+    constexpr auto prop_name = "cbn.shadow_mask";
+    const auto props = SDL_GetRendererProperties( renderer );
+    auto *mask = static_cast<SDL_Texture *>( SDL_GetPointerProperty( props, prop_name, nullptr ) );
+    auto mask_w = 0.0f;
+    auto mask_h = 0.0f;
+    if( mask != nullptr && SDL_GetTextureSize( mask, &mask_w, &mask_h ) &&
+        static_cast<int>( mask_w ) == w && static_cast<int>( mask_h ) == h ) {
+        return mask;
+    }
+    if( mask != nullptr ) {
+        SDL_DestroyTexture( mask );
+    }
+    mask = SDL_CreateTexture( renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, w, h );
+    if( mask != nullptr ) {
+        SDL_SetTextureBlendMode( mask, SDL_BLENDMODE_BLEND );
+        SDL_SetTextureScaleMode( mask, SDL_SCALEMODE_LINEAR );
+    }
+    SDL_SetPointerProperty( props, prop_name, mask );
+    return mask;
+}
+
+/// True if the player sees the tile (not only remembers it).
+auto is_seen( const lit_level ll ) -> bool
+{
+    return ll == lit_level::LOW || ll == lit_level::LIT || ll == lit_level::BRIGHT ||
+           ll == lit_level::BRIGHT_ONLY;
 }
 
 } // namespace
@@ -3153,15 +3363,32 @@ void cata_tiles::draw( point dest, const tripoint_bub_ms &center, int width, int
 
     o = iso_mode ? center.xy() : center.xy() - point( POSX, POSY );
 
-    op = dest;
+    // smooth movement: the camera lags a little behind the view center
+    const auto motion = tile_motion::read_settings();
+    const auto motion_now = tile_motion::motion_clock::now();
+    auto camera_shift = point_zero;
+    if( motion.camera ) {
+        auto &camera = tile_motion::camera_tracker();
+        tile_motion::begin_frame( camera, motion_now, motion.duration );
+        const auto off = tile_motion::track( camera, &camera, bub_to_abs( center ), false );
+        camera_shift = -motion_to_screen( off, iso_mode, tile_width, tile_height );
+    }
+    creatures_slide = motion.creatures;
+    if( creatures_slide ) {
+        tile_motion::begin_frame( tile_motion::creature_tracker(), motion_now, motion.duration );
+    }
+    deferred_critters.clear();
+    camera_margin = camera_shift == point_zero ? 0 : iso_mode ? 4 : 2;
+
+    op = dest + camera_shift;
     // Rounding up to include incomplete tiles at the bottom/right edges
     screentile_width = divide_round_up( width, tile_width );
     screentile_height = divide_round_up( height, tile_height );
 
-    const int min_col = 0;
-    const int max_col = s.x;
-    const int min_row = 0;
-    const int max_row = s.y;
+    const int min_col = -camera_margin;
+    const int max_col = s.x + camera_margin;
+    const int min_row = -camera_margin;
+    const int max_row = s.y + camera_margin;
 
     //limit the render area to maximum view range (121x121 square centered on player)
     const int min_visible_x = g->u.bub_pos().x() % SEEX;
@@ -3763,6 +3990,280 @@ void cata_tiles::draw( point dest, const tripoint_bub_ms &center, int width, int
         }
     };
 
+    const auto draw_deferred_critters = [&]() {
+        drawing_deferred_critters = true;
+        for( auto &d : deferred_critters ) {
+            entity_screen_shift = d.shift;
+            const bool invisible[5] = { d.invisible[0], d.invisible[1], d.invisible[2], d.invisible[3], d.invisible[4] };
+            draw_critter_at( d.pos, d.ll, d.height_3d, invisible, d.z_drop );
+        }
+        entity_screen_shift = point_zero;
+        drawing_deferred_critters = false;
+        deferred_critters.clear();
+    };
+
+    // --- volume effects: smooth light, shading at walls, sun shadows (top-down tiles only) ---
+    const auto ambience = iso_mode ? tile_ambience::ambience_settings{} :
+                          tile_ambience::read_settings();
+    const auto special_vision = nv_goggles_activated || env_goggles_activated || g->u.is_underwater();
+    smooth_light_frame = ambience.smooth_light && !special_vision;
+    const auto tile_rect_at = [&]( const tripoint_bub_ms & p ) {
+        const auto tl = player_to_screen( p.xy() );
+        return SDL_FRect{ .x = static_cast<float>( tl.x ), .y = static_cast<float>( tl.y ),
+                          .w = static_cast<float>( tile_width ), .h = static_cast<float>( tile_height ) };
+    };
+    const auto ter_at = [&]( const tripoint_bub_ms & p ) -> const ter_t & { // *NOPAD*
+        return here.inbounds( p ) ? here.ter( p ).obj() : t_null.obj();
+    };
+
+    // the shadow mask holds the sun shadows of the whole screen; it is drawn row by row
+    // after the ground of the row, so the shadows are under furniture, items and creatures
+    SDL_Texture *shadow_mask = nullptr;
+    auto shadow_opacity = 0.0f;
+    if( ambience.sun_shadows && !special_vision && center.z() >= 0 ) {
+        const auto rise = sunrise( calendar::turn );
+        const auto set = sunset( calendar::turn );
+        const auto day_fraction = static_cast<float>( to_turns<double>( calendar::turn - rise ) /
+                                  std::max( 1.0, to_turns<double>( set - rise ) ) );
+        const auto daylight = g->natural_light_level( center.z() ) / static_cast<float>
+                              ( default_daylight_level() );
+        if( const auto sun = tile_ambience::sun_shadow_at( day_fraction, daylight ) ) {
+            shadow_opacity = sun->opacity * ambience.strength * 0.65f;
+            sun_px = SDL_FPoint{ .x = sun->x * tile_width / tile_height, .y = sun->y };
+            auto *const target = SDL_GetRenderTarget( renderer.get() );
+            auto out_w = 0;
+            auto out_h = 0;
+            if( target != nullptr ) {
+                auto fw = 0.0f;
+                auto fh = 0.0f;
+                SDL_GetTextureSize( target, &fw, &fh );
+                out_w = static_cast<int>( fw );
+                out_h = static_cast<int>( fh );
+            } else {
+                SDL_GetCurrentRenderOutputSize( renderer.get(), &out_w, &out_h );
+            }
+            // half resolution: the linear filter gives the shadows soft edges
+            shadow_mask = out_w > 1 && out_h > 1
+                          ? shadow_mask_texture( renderer.get(), out_w / 2, out_h / 2 ) : nullptr;
+            auto old_color = SDL_Color{};
+            auto old_blend = SDL_BLENDMODE_BLEND;
+            SDL_GetRenderDrawColor( renderer.get(), &old_color.r, &old_color.g, &old_color.b, &old_color.a );
+            SDL_GetRenderDrawBlendMode( renderer.get(), &old_blend );
+            if( shadow_mask != nullptr && SDL_SetRenderTarget( renderer.get(), shadow_mask ) ) {
+                SDL_SetRenderScale( renderer.get(), 0.5f, 0.5f );
+                SDL_SetRenderDrawColor( renderer.get(), 0, 0, 0, 0 );
+                SDL_RenderClear( renderer.get() );
+                auto blocks = geometry_batch{};
+                shadow_prepass = true;
+                for( tile_render_info &p : draw_points ) {
+                    if( p.pos.z() != center.z() || p.invisible[0] || !is_seen( p.ll ) ) {
+                        continue;
+                    }
+                    const auto &t = ter_at( p.pos );
+                    const auto rect = tile_rect_at( p.pos );
+                    const auto block = terrain_block_height( t );
+                    if( block > 0.0f ) {
+                        add_block_shadow( blocks, { .x = rect.x, .y = rect.y }, rect.w, rect.h, block * rect.h );
+                    }
+                    if( const auto vp = here.veh_at( p.pos ) ) {
+                        const auto veh_height = vp->obstacle_at_part() ? 0.8f : 0.35f;
+                        add_block_shadow( blocks, { .x = rect.x, .y = rect.y }, rect.w, rect.h, veh_height * rect.h );
+                    }
+                    auto height_3d = 0;
+                    if( casts_sprite_shadow( t ) ) {
+                        draw_terrain( p.pos, p.ll, height_3d, p.invisible, 0 );
+                    }
+                    if( here.has_furn( p.pos ) ) {
+                        draw_furniture( p.pos, p.ll, height_3d, p.invisible, 0 );
+                    }
+                    if( g->critter_at( p.pos, true ) != nullptr ) {
+                        draw_critter_at( p.pos, p.ll, height_3d, p.invisible, 0 );
+                        entity_screen_shift = point_zero;
+                    }
+                }
+                shadow_prepass = false;
+                flush( blocks, renderer.get() );
+                // no sun shadow on the casters of block shadows, under roofs and on unseen tiles;
+                // the base of a tree stays in the shade of its crown
+                auto erase = std::vector<SDL_FRect> {};
+                for( tile_render_info &p : draw_points ) {
+                    if( p.pos.z() != center.z() ) {
+                        continue;
+                    }
+                    const auto &t = ter_at( p.pos );
+                    if( p.invisible[0] || !is_seen( p.ll ) || !here.is_outside( p.pos ) ||
+                        terrain_block_height( t ) > 0.0f ) {
+                        erase.push_back( tile_rect_at( p.pos ) );
+                    }
+                }
+                SDL_SetRenderDrawColor( renderer.get(), 0, 0, 0, 0 );
+                SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_NONE );
+                SDL_RenderFillRects( renderer.get(), erase.data(), static_cast<int>( erase.size() ) );
+                SDL_SetRenderTarget( renderer.get(), target );
+                SDL_SetRenderDrawColor( renderer.get(), old_color.r, old_color.g, old_color.b, old_color.a );
+                SDL_SetRenderDrawBlendMode( renderer.get(), old_blend );
+                SDL_SetTextureAlphaModFloat( shadow_mask, shadow_opacity );
+            } else {
+                shadow_mask = nullptr;
+            }
+        }
+    }
+
+    /// Shading at walls on the ground of one row of tiles.
+    const auto draw_wall_shading = [&]( const auto & row_points ) {
+        auto batch = geometry_batch{};
+        const auto a = 0.34f * ambience.strength * 1.6f;
+        const auto depth = 0.4f;
+        const auto fp = []( const float x, const float y ) { return SDL_FPoint{ .x = x, .y = y }; };
+        for( const tile_render_info &p : row_points ) {
+            if( p.pos.z() != center.z() || p.invisible[0] || !is_seen( p.ll ) ||
+                is_wall_like( ter_at( p.pos ) ) ) {
+                continue;
+            }
+            const auto wall = [&]( const point & d ) { return is_wall_like( ter_at( p.pos + d ) ); };
+            const auto n = wall( point_north );
+            const auto s = wall( point_south );
+            const auto w = wall( point_west );
+            const auto e = wall( point_east );
+            const auto r = tile_rect_at( p.pos );
+            const auto dx = r.w * depth;
+            const auto dy = r.h * depth;
+            const auto x0 = r.x;
+            const auto x1 = r.x + r.w;
+            const auto y0 = r.y;
+            const auto y1 = r.y + r.h;
+            if( n ) {
+                add_quad( batch, { fp( x0, y0 ), fp( x1, y0 ), fp( x1, y0 + dy ), fp( x0, y0 + dy ) }, { a, a, 0, 0 } );
+            }
+            if( s ) {
+                add_quad( batch, { fp( x0, y1 - dy ), fp( x1, y1 - dy ), fp( x1, y1 ), fp( x0, y1 ) }, { 0, 0, a, a } );
+            }
+            if( w ) {
+                add_quad( batch, { fp( x0, y0 ), fp( x0 + dx, y0 ), fp( x0 + dx, y1 ), fp( x0, y1 ) }, { a, 0, 0, a } );
+            }
+            if( e ) {
+                add_quad( batch, { fp( x1 - dx, y0 ), fp( x1, y0 ), fp( x1, y1 ), fp( x1 - dx, y1 ) }, { 0, a, a, 0 } );
+            }
+            // outer corners: a wall only on the diagonal
+            if( !n && !w && wall( point_north_west ) ) {
+                add_quad( batch, { fp( x0, y0 ), fp( x0 + dx, y0 ), fp( x0 + dx, y0 + dy ), fp( x0, y0 + dy ) }, { a, 0, 0, 0 } );
+            }
+            if( !n && !e && wall( point_north_east ) ) {
+                add_quad( batch, { fp( x1 - dx, y0 ), fp( x1, y0 ), fp( x1, y0 + dy ), fp( x1 - dx, y0 + dy ) }, { 0, a, 0, 0 } );
+            }
+            if( !s && !e && wall( point_south_east ) ) {
+                add_quad( batch, { fp( x1 - dx, y1 - dy ), fp( x1, y1 - dy ), fp( x1, y1 ), fp( x1 - dx, y1 ) }, { 0, 0, a, 0 } );
+            }
+            if( !s && !w && wall( point_south_west ) ) {
+                add_quad( batch, { fp( x0, y1 - dy ), fp( x0 + dx, y1 - dy ), fp( x0 + dx, y1 ), fp( x0, y1 ) }, { 0, 0, 0, a } );
+            }
+        }
+        flush( batch, renderer.get() );
+    };
+
+    /// Darkness over the map: each tile is split in four quads; the corners blend the
+    /// darkness of the neighbor tiles, so light fades smoothly from tile to tile.
+    const auto draw_smooth_light = [&]() {
+        const auto &vis = here.get_visibility_variables_cache();
+        const auto cols = max_col - min_col + 3;
+        const auto rows = max_row - min_row + 3;
+        // screen tile of a map tile (top-down only), +1 for the border
+        const auto cell_of = [&]( const tripoint_bub_ms & p ) {
+            return point( p.x() - o.x() - min_col + 1, p.y() - o.y() - min_row + 1 );
+        };
+        constexpr auto unseen = -1.0f;
+        auto dark = std::vector<float>( static_cast<size_t>( cols * rows ), unseen );
+        const auto in_grid = [&]( const point & c ) { return c.x >= 0 && c.y >= 0 && c.x < cols && c.y < rows; };
+        const auto at = [&]( const point & c ) -> float & { // *NOPAD*
+            return dark[static_cast<size_t>( std::clamp( c.y, 0, rows - 1 ) * cols + std::clamp( c.x, 0, cols - 1 ) )];
+        };
+        for( const tile_render_info &p : draw_points ) {
+            if( p.invisible[0] || !is_seen( p.ll ) ) {
+                continue;
+            }
+            auto d = 0.0f;
+            if( p.ll == lit_level::LOW && here.inbounds( p.pos ) ) {
+                const auto light = map::apparent_light_helper( here.get_cache_ref( p.pos.z() ), p.pos,
+                                   vis.visibility_scale_factor ).apparent_light;
+                d = tile_ambience::darkness_for_light( light, vis.vision_threshold );
+            }
+            if( in_grid( cell_of( p.pos ) ) ) {
+                at( cell_of( p.pos ) ) = d;
+            }
+        }
+        // unseen tiles at the edge of the view are a little darker than the seen tiles next
+        // to them, so the seen tiles fade a little at the edge (almost nothing by day)
+        auto rim = dark;
+        for( auto y = 0; y < rows; ++y ) {
+            for( auto x = 0; x < cols; ++x ) {
+                auto &cell = rim[static_cast<size_t>( y * cols + x )];
+                if( cell != unseen ) {
+                    continue;
+                }
+                auto sum = 0.0f;
+                auto count = 0;
+                for( const auto &d : eight_horizontal_neighbors ) {
+                    const auto n = point( x, y ) + d.xy();
+                    if( in_grid( n ) && at( n ) != unseen ) {
+                        sum += at( n );
+                        count++;
+                    }
+                }
+                cell = count > 0 ? std::min( 1.0f,
+                                             sum / static_cast<float>( count ) + tile_ambience::unseen_rim ) : 0.0f;
+            }
+        }
+        dark = std::move( rim );
+        // darkness is a deep cold blue, not plain black: it reads as night, not as dirt
+        const auto night_tint = SDL_FColor{ .r = 0.02f, .g = 0.03f, .b = 0.09f, .a = 1.0f };
+        auto batch = geometry_batch{};
+        for( const tile_render_info &p : draw_points ) {
+            const auto c = cell_of( p.pos );
+            if( p.invisible[0] || !is_seen( p.ll ) || !in_grid( c ) ) {
+                continue;
+            }
+            const auto v = [&]( const int dx, const int dy ) { return at( c + point( dx, dy ) ); };
+            const auto mid = v( 0, 0 );
+            const auto n = ( mid + v( 0, -1 ) ) / 2;
+            const auto s = ( mid + v( 0, 1 ) ) / 2;
+            const auto w = ( mid + v( -1, 0 ) ) / 2;
+            const auto e = ( mid + v( 1, 0 ) ) / 2;
+            const auto nw = ( mid + v( -1, 0 ) + v( 0, -1 ) + v( -1, -1 ) ) / 4;
+            const auto ne = ( mid + v( 1, 0 ) + v( 0, -1 ) + v( 1, -1 ) ) / 4;
+            const auto se = ( mid + v( 1, 0 ) + v( 0, 1 ) + v( 1, 1 ) ) / 4;
+            const auto sw = ( mid + v( -1, 0 ) + v( 0, 1 ) + v( -1, 1 ) ) / 4;
+            if( std::max( { mid, n, s, w, e, nw, ne, se, sw } ) < 0.004f ) {
+                continue;
+            }
+            const auto r = tile_rect_at( p.pos );
+            const auto fp = []( const float x, const float y ) { return SDL_FPoint{ .x = x, .y = y }; };
+            const auto x0 = r.x;
+            const auto xm = r.x + r.w / 2;
+            const auto x1 = r.x + r.w;
+            const auto y0 = r.y;
+            const auto ym = r.y + r.h / 2;
+            const auto y1 = r.y + r.h;
+            add_quad( batch, { fp( x0, y0 ), fp( xm, y0 ), fp( xm, ym ), fp( x0, ym ) }, { nw, n, mid, w },
+                      night_tint );
+            add_quad( batch, { fp( xm, y0 ), fp( x1, y0 ), fp( x1, ym ), fp( xm, ym ) }, { n, ne, e, mid },
+                      night_tint );
+            add_quad( batch, { fp( xm, ym ), fp( x1, ym ), fp( x1, y1 ), fp( xm, y1 ) }, { mid, e, se, s },
+                      night_tint );
+            add_quad( batch, { fp( x0, ym ), fp( xm, ym ), fp( xm, y1 ), fp( x0, y1 ) }, { w, mid, s, sw },
+                      night_tint );
+        }
+        flush( batch, renderer.get() );
+    };
+
+    /// Sun shadows on the ground of one row of tiles.
+    const auto draw_shadow_band = [&]( const tile_render_info & first ) {
+        const auto r = tile_rect_at( first.pos );
+        const auto band = SDL_FRect{ .x = static_cast<float>( dest.x ), .y = r.y,
+                                     .w = static_cast<float>( width ), .h = r.h };
+        const auto src = SDL_FRect{ .x = band.x / 2, .y = band.y / 2, .w = band.w / 2, .h = band.h / 2 };
+        SDL_RenderTexture( renderer.get(), shadow_mask, &src, &band );
+    };
+
     {
         ZoneScopedN( "cata_tiles_draw_queued_points" );
         if( !draw_points.empty() ) {
@@ -3779,6 +4280,14 @@ void cata_tiles::draw( point dest, const tripoint_bub_ms &center, int width, int
                         if( p.pos.z() == z ) {
                             draw_terrain( p.pos, p.ll, p.height_3d, p.invisible, center.z() - p.pos.z() );
                             draw_zone_overlay_for( p );
+                        }
+                    }
+                    if( z == center.z() ) {
+                        if( ambience.ambient_occlusion ) {
+                            draw_wall_shading( row_points );
+                        }
+                        if( shadow_mask != nullptr ) {
+                            draw_shadow_band( *row_begin );
                         }
                     }
                     for( tile_render_info &p : row_points ) {
@@ -3809,9 +4318,15 @@ void cata_tiles::draw( point dest, const tripoint_bub_ms &center, int width, int
                     }
                     row_begin = row_end;
                 }
+                draw_deferred_critters();
             }
         }
     }
+    creatures_slide = false;
+    if( smooth_light_frame ) {
+        draw_smooth_light();
+    }
+    smooth_light_frame = false;
 
     {
         ZoneScopedN( "cata_tiles_draw_final_layers" );
@@ -4506,8 +5021,8 @@ bool cata_tiles::draw_from_id_string(
     // check to make sure that we are drawing within a valid area
     // [0->width|height / tile_width|height]
 
-    half_open_rectangle<point_bub_ms> screen_bounds( o, o + point( screentile_width,
-            screentile_height ) );
+    half_open_rectangle<point_bub_ms> screen_bounds( o - point( camera_margin, camera_margin ),
+            o + point( screentile_width + camera_margin, screentile_height + camera_margin ) );
     if( !as_independent_entity &&
         !tile_iso &&
         !screen_bounds.contains( pos.xy() ) ) {
@@ -4570,7 +5085,7 @@ bool cata_tiles::draw_from_id_string(
 
     // translate from player-relative to screen relative tile position
     const auto screen_pos = as_independent_entity ? pos.xy() : point_bub_ms( player_to_screen(
-                                pos.xy() ) );
+                                pos.xy() ) + entity_screen_shift );
 
     auto simple_point_hash = []( const auto & p ) {
         return p.x + p.y * 65536;
@@ -4864,7 +5379,7 @@ bool cata_tiles::draw_sprite_at( const tile_type &tile, point_bub_ms p,
         fx_type = ll == lit_level::LOW
                   ? tileset_fx_type::underwater_dark
                   : tileset_fx_type::underwater;
-    } else if( ll == lit_level::LOW ) {
+    } else if( ll == lit_level::LOW && !smooth_light_frame ) {
         fx_type = tileset_fx_type::shadow;
     } else {
         fx_type = tileset_fx_type::none;
@@ -4914,6 +5429,15 @@ bool cata_tiles::draw_sprite_at( const tile_type &tile, point_bub_ms p,
                     tileset_ptr->get_tile_width() ) + warp_offset_screen_y;
     destination.w = width * tile_width * tile.pixelscale / tileset_ptr->get_tile_width();
     destination.h = height * tile_height * tile.pixelscale / tileset_ptr->get_tile_height();
+
+    if( shadow_prepass ) {
+        // only sprites taller than a tile stand up and cast a sun shadow
+        const auto upright = !rotate_sprite || rota == 0 || rota == 4;
+        if( is_fg && upright && destination.h > tile_height ) {
+            add_sprite_shadow( renderer.get(), *sprite_tex, destination, rotate_sprite && rota == 4 );
+        }
+        return true;
+    }
 
     const auto should_apply_light_tint = light_tint.has_value() &&
                                          ( fx_type == tileset_fx_type::none ||
@@ -5075,6 +5599,9 @@ bool cata_tiles::draw_tile_at( const tile_type &tile, point_bub_ms p,
 
 bool cata_tiles::draw_color_at( const SDL_Color &color, point_bub_ms pos, SDL_BlendMode blend_mode )
 {
+    if( shadow_prepass ) {
+        return true;
+    }
     SDL_FRect rect{
         float( pos.x() ),
         float( pos.y() ),
@@ -5967,6 +6494,22 @@ bool cata_tiles::draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &h
             return false;
         }
         const Creature &critter = *pcritter;
+        if( creatures_slide && !drawing_deferred_critters ) {
+            const auto off = tile_motion::track( tile_motion::creature_tracker(), &critter,
+                                                 bub_to_abs( p ), on_moving_vehicle( p ) );
+            const auto shift = motion_to_screen( off, tile_iso, tile_width, tile_height );
+            if( shift != point_zero && shadow_prepass ) {
+                // the shadow goes where the creature is drawn now
+                entity_screen_shift = shift;
+            } else if( shift != point_zero ) {
+                deferred_critters.push_back( {
+                    .pos = p, .ll = ll, .height_3d = height_3d,
+                    .invisible = { invisible[0], invisible[1], invisible[2], invisible[3], invisible[4] },
+                    .z_drop = z_drop, .shift = shift,
+                } );
+                return true;
+            }
+        }
         enchantment_vision_id special = g->u.sees_with_specials( critter );
         if( !invisible[0] || special != enchantment_vision_id::NULL_ID() ) {
             if( !g->u.sees( critter ) ) {
