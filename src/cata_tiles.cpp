@@ -6,6 +6,7 @@
 #    include "calendar.h"
 #    include "cata_tiles.h"
 #    include "coop/coop.h"
+#    include "tiles/motion.h"
 #    include "cata_utility.h"
 #    include "catacharset.h"
 #    include "character.h"
@@ -282,6 +283,48 @@ void draw_zone_overlay( const draw_zone_overlay_options &opt )
         opt.overlay_strings.emplace( center,
                                      formatted_text( opt.name, catacurses::white, text_alignment::center ) );
     }
+}
+
+// --- smooth movement (tiles/motion.h) ---
+
+/// Screen shift (pixels) of the creature that is drawn now.
+auto entity_screen_shift = point_zero;
+/// Extra tiles drawn around the visible area while the camera slides.
+auto camera_margin = 0;
+/// True while the main map is drawn and creatures slide between tiles.
+auto creatures_slide = false;
+/// True while the sliding creatures are drawn (after their z-level).
+auto drawing_deferred_critters = false;
+
+/// A sliding creature. It is drawn after all tiles of its z-level, so the
+/// terrain of the next row does not cover it while it is between two rows.
+struct deferred_critter {
+    tripoint_bub_ms pos;
+    lit_level ll;
+    int height_3d;
+    std::array<bool, 5> invisible;
+    int z_drop;
+    point shift;
+};
+auto deferred_critters = std::vector<deferred_critter> {};
+
+/// Screen shift (pixels) of an offset in tiles.
+auto motion_to_screen( const tile_motion::tile_offset &off, const bool iso, const int tile_w,
+                       const int tile_h ) -> point
+{
+    if( iso ) {
+        return point( static_cast<int>( std::lround( ( off.x + off.y ) * tile_w / 2.0f ) ),
+                      static_cast<int>( std::lround( ( off.y - off.x ) * tile_w / 4.0f ) ) );
+    }
+    return point( static_cast<int>( std::lround( off.x * tile_w ) ),
+                  static_cast<int>( std::lround( off.y * tile_h ) ) );
+}
+
+/// True if @p p is on a moving vehicle: creatures there move with the vehicle and do not slide.
+auto on_moving_vehicle( const tripoint_bub_ms &p ) -> bool
+{
+    const auto vp = get_map().veh_at( p );
+    return vp && vp->vehicle().velocity != 0;
 }
 
 } // namespace
@@ -3153,15 +3196,32 @@ void cata_tiles::draw( point dest, const tripoint_bub_ms &center, int width, int
 
     o = iso_mode ? center.xy() : center.xy() - point( POSX, POSY );
 
-    op = dest;
+    // smooth movement: the camera lags a little behind the view center
+    const auto motion = tile_motion::read_settings();
+    const auto motion_now = tile_motion::motion_clock::now();
+    auto camera_shift = point_zero;
+    if( motion.camera ) {
+        auto &camera = tile_motion::camera_tracker();
+        tile_motion::begin_frame( camera, motion_now, motion.duration );
+        const auto off = tile_motion::track( camera, &camera, bub_to_abs( center ), false );
+        camera_shift = -motion_to_screen( off, iso_mode, tile_width, tile_height );
+    }
+    creatures_slide = motion.creatures;
+    if( creatures_slide ) {
+        tile_motion::begin_frame( tile_motion::creature_tracker(), motion_now, motion.duration );
+    }
+    deferred_critters.clear();
+    camera_margin = camera_shift == point_zero ? 0 : iso_mode ? 4 : 2;
+
+    op = dest + camera_shift;
     // Rounding up to include incomplete tiles at the bottom/right edges
     screentile_width = divide_round_up( width, tile_width );
     screentile_height = divide_round_up( height, tile_height );
 
-    const int min_col = 0;
-    const int max_col = s.x;
-    const int min_row = 0;
-    const int max_row = s.y;
+    const int min_col = -camera_margin;
+    const int max_col = s.x + camera_margin;
+    const int min_row = -camera_margin;
+    const int max_row = s.y + camera_margin;
 
     //limit the render area to maximum view range (121x121 square centered on player)
     const int min_visible_x = g->u.bub_pos().x() % SEEX;
@@ -3763,6 +3823,18 @@ void cata_tiles::draw( point dest, const tripoint_bub_ms &center, int width, int
         }
     };
 
+    const auto draw_deferred_critters = [&]() {
+        drawing_deferred_critters = true;
+        for( auto &d : deferred_critters ) {
+            entity_screen_shift = d.shift;
+            const bool invisible[5] = { d.invisible[0], d.invisible[1], d.invisible[2], d.invisible[3], d.invisible[4] };
+            draw_critter_at( d.pos, d.ll, d.height_3d, invisible, d.z_drop );
+        }
+        entity_screen_shift = point_zero;
+        drawing_deferred_critters = false;
+        deferred_critters.clear();
+    };
+
     {
         ZoneScopedN( "cata_tiles_draw_queued_points" );
         if( !draw_points.empty() ) {
@@ -3809,9 +3881,11 @@ void cata_tiles::draw( point dest, const tripoint_bub_ms &center, int width, int
                     }
                     row_begin = row_end;
                 }
+                draw_deferred_critters();
             }
         }
     }
+    creatures_slide = false;
 
     {
         ZoneScopedN( "cata_tiles_draw_final_layers" );
@@ -4506,8 +4580,8 @@ bool cata_tiles::draw_from_id_string(
     // check to make sure that we are drawing within a valid area
     // [0->width|height / tile_width|height]
 
-    half_open_rectangle<point_bub_ms> screen_bounds( o, o + point( screentile_width,
-            screentile_height ) );
+    half_open_rectangle<point_bub_ms> screen_bounds( o - point( camera_margin, camera_margin ),
+            o + point( screentile_width + camera_margin, screentile_height + camera_margin ) );
     if( !as_independent_entity &&
         !tile_iso &&
         !screen_bounds.contains( pos.xy() ) ) {
@@ -4570,7 +4644,7 @@ bool cata_tiles::draw_from_id_string(
 
     // translate from player-relative to screen relative tile position
     const auto screen_pos = as_independent_entity ? pos.xy() : point_bub_ms( player_to_screen(
-                                pos.xy() ) );
+                                pos.xy() ) + entity_screen_shift );
 
     auto simple_point_hash = []( const auto & p ) {
         return p.x + p.y * 65536;
@@ -5967,6 +6041,19 @@ bool cata_tiles::draw_critter_at( const tripoint_bub_ms &p, lit_level ll, int &h
             return false;
         }
         const Creature &critter = *pcritter;
+        if( creatures_slide && !drawing_deferred_critters ) {
+            const auto off = tile_motion::track( tile_motion::creature_tracker(), &critter,
+                                                 bub_to_abs( p ), on_moving_vehicle( p ) );
+            const auto shift = motion_to_screen( off, tile_iso, tile_width, tile_height );
+            if( shift != point_zero ) {
+                deferred_critters.push_back( {
+                    .pos = p, .ll = ll, .height_3d = height_3d,
+                    .invisible = { invisible[0], invisible[1], invisible[2], invisible[3], invisible[4] },
+                    .z_drop = z_drop, .shift = shift,
+                } );
+                return true;
+            }
+        }
         enchantment_vision_id special = g->u.sees_with_specials( critter );
         if( !invisible[0] || special != enchantment_vision_id::NULL_ID() ) {
             if( !g->u.sees( critter ) ) {

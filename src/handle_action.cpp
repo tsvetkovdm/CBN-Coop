@@ -6,6 +6,7 @@
 #include "auto_pickup.h"
 #include "avatar.h"
 #include "coop/coop.h"
+#include "tiles/motion.h"
 #include "avatar_action.h"
 #include "avatar_functions.h"
 #include "bionics.h"
@@ -509,10 +510,17 @@ input_context game::get_player_input( std::string &action )
                 ZoneScopedN( "get_player_input_redraw_invalidated" );
                 ui_manager::redraw_invalidated();
             }
+            // smooth movement: the frame just drawn may have started a slide
+            const auto sliding = tile_motion::needs_frames();
+            if( sliding ) {
+                invalidate_main_ui_adaptor();
+            }
             auto keep_waiting = false;
             {
                 ZoneScopedN( "get_player_input_handle_mouseview" );
-                if( needs_timed_poll ) {
+                if( sliding ) {
+                    ctxt.set_timeout( 15 );
+                } else if( needs_timed_poll ) {
                     ctxt.set_timeout( coop::wants_pump() ? 50 : 125 );
                 } else {
                     ctxt.reset_timeout();

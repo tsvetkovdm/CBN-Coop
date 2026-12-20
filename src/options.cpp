@@ -2259,6 +2259,22 @@ void options_manager::add_options_graphics()
 
     get_option( "SKIP_EXPLOSION_ANIMATION_AFTER" ).setPrerequisite( "ANIMATIONS" );
 
+    add( "SMOOTH_MOVEMENT", graphics, translate_marker( "Smooth movement" ),
+    translate_marker( "Tiles only.  Off: the map jumps from tile to tile.  Camera: the view slides after the player.  Camera and creatures: creatures also slide from tile to tile." ), {
+        { "off", translate_marker( "Off" ) },
+        { "camera", translate_marker( "Camera" ) },
+        { "all", translate_marker( "Camera and creatures" ) }
+    }, "all", COPT_CURSES_HIDE );
+
+    get_option( "SMOOTH_MOVEMENT" ).setPrerequisite( "ANIMATIONS" );
+
+    add( "SMOOTH_MOVEMENT_DURATION", graphics, translate_marker( "Smooth movement time" ),
+         translate_marker( "How long one step of smooth movement takes, in ms." ),
+         40, 300, 110, COPT_CURSES_HIDE
+       );
+
+    get_option( "SMOOTH_MOVEMENT_DURATION" ).setPrerequisites( "SMOOTH_MOVEMENT", { "camera", "all" } );
+
     add( "BULLETS_AS_LASERS", graphics, translate_marker( "Draw bullets as lines" ),
          translate_marker( "If true, bullets are drawn as lines of images, and the animation lasts only one frame." ),
          true
